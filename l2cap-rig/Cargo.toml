@@ -1,0 +1,28 @@
+[package]
+name = "bluest-l2cap-rig"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A two-program rig for exercising bluest's L2CAP path between a Mac (the central) and a Linux peer"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace root: bluest's package is not one, and upstream's CI never looks here.
+[workspace]
+
+[[bin]]
+name = "l2cap-sink"
+path = "src/bin/sink.rs"
+
+[[bin]]
+name = "l2cap-pump"
+path = "src/bin/pump.rs"
+
+[dependencies]
+bluest = { path = "..", features = ["l2cap", "unstable"] }
+futures-lite = { version = "2.6", features = ["std", "alloc"] }
+tokio = { version = "1.20", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# bluest has no listening side (v0.7.0: `Device::open_l2cap_channel` is its only L2CAP entry
+# point), so the peer listens with bluest's own Linux stack. The version bluest pins.
+bluer = { version = "0.17.4", features = ["l2cap"] }

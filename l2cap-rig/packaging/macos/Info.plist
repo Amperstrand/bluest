@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>amperstrand.bluest-l2cap-rig</string>
+	<key>CFBundleName</key>
+	<string>l2cap-pump</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>A test rig: sends a known byte stream over one L2CAP channel to a peer and checks what arrives.</string>
+</dict>
+</plist>
