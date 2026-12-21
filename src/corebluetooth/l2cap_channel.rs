@@ -1,8 +1,11 @@
 use core::ptr::NonNull;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::*;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::{fmt, pin};
+use std::time::Duration;
+use std::{fmt, pin, thread};
 
 use futures_lite::io::{AsyncRead, AsyncWrite, BlockOn};
 use objc2::rc::Retained;
@@ -10,7 +13,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_bluetooth::CBL2CAPChannel;
 use objc2_foundation::{
-    NSDefaultRunLoopMode, NSInputStream, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSDate, NSDefaultRunLoopMode, NSInputStream, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
     NSOutputStream, NSRunLoop, NSStream, NSStreamDelegate, NSStreamEvent, NSString,
 };
 use tracing::{debug, trace, warn};
@@ -18,7 +21,40 @@ use tracing::{debug, trace, warn};
 use super::dispatch::Dispatched;
 use crate::l2cap_channel::{PIPE_CAPACITY, derive_async_read, derive_async_write};
 
-/// Utility struct to close the channel on drop.
+fn ble_runloop() -> &'static NSRunLoop {
+    static PTR: OnceLock<usize> = OnceLock::new();
+    static READY: AtomicBool = AtomicBool::new(false);
+    if READY.load(Acquire) {
+        trace!("ble_runloop: returning cached runloop");
+        unsafe { return &*(*PTR.get().unwrap() as *const NSRunLoop) }
+    }
+    thread::Builder::new()
+        .name("bluest-l2cap-rl".into())
+        .spawn(|| unsafe {
+            let rl = NSRunLoop::currentRunLoop();
+            let _ = PTR.set(&*rl as *const NSRunLoop as usize);
+            READY.store(true, Release);
+            loop {
+                let mode = NSDefaultRunLoopMode;
+                let date = NSDate::dateWithTimeIntervalSinceNow(999999.0);
+                if !rl.runMode_beforeDate(mode, &date) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .expect("ble_runloop thread spawn failed");
+    let mut waited = 0u64;
+    while !READY.load(Acquire) {
+        thread::sleep(Duration::from_millis(1));
+        waited += 1;
+        if waited > 5000 {
+            panic!("ble_runloop: timed out waiting for READY after 5s");
+        }
+    }
+    debug!("ble_runloop: ready after {waited}ms");
+    unsafe { &*(*PTR.get().unwrap() as *const NSRunLoop) }
+}
+
 pub(super) struct L2capCloser {
     channel: Dispatched<CBL2CAPChannel>,
 }
@@ -56,7 +92,6 @@ impl L2capChannel {
 derive_async_read!(L2capChannel, reader);
 derive_async_write!(L2capChannel, writer);
 
-/// The reader side of an L2CAP channel.
 pub struct L2capChannelReader {
     stream: piper::Reader,
     _closer: Arc<L2capCloser>,
@@ -64,7 +99,6 @@ pub struct L2capChannelReader {
 }
 
 impl L2capChannelReader {
-    /// Creates a new L2capChannelReader.
     pub(crate) fn new(channel: Dispatched<CBL2CAPChannel>) -> Self {
         let (read_rx, read_tx) = piper::pipe(PIPE_CAPACITY);
         let closer = Arc::new(L2capCloser {
@@ -75,7 +109,8 @@ impl L2capChannelReader {
             let input_stream = channel.inputStream().unwrap();
             let delegate = InputStreamDelegate::new(read_tx);
             input_stream.setDelegate(Some(&ProtocolObject::from_retained(delegate.clone())));
-            input_stream.scheduleInRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSDefaultRunLoopMode);
+            let rl = ble_runloop();
+            input_stream.scheduleInRunLoop_forMode(rl, NSDefaultRunLoopMode);
             input_stream.open();
             delegate
         });
@@ -96,7 +131,6 @@ impl fmt::Debug for L2capChannelReader {
     }
 }
 
-/// The writer side of an L2CAP channel.
 pub struct L2capChannelWriter {
     stream: piper::Writer,
     closer: Arc<L2capCloser>,
@@ -104,7 +138,6 @@ pub struct L2capChannelWriter {
 }
 
 impl L2capChannelWriter {
-    /// Creates a new L2capChannelWriter.
     pub(crate) fn new(channel: Dispatched<CBL2CAPChannel>) -> Self {
         let (write_rx, write_tx) = piper::pipe(PIPE_CAPACITY);
         let closer = Arc::new(L2capCloser {
@@ -115,7 +148,8 @@ impl L2capChannelWriter {
             let output_stream = channel.outputStream().unwrap();
             let delegate = OutputStreamDelegate::new(write_rx, Dispatched::retain(&output_stream));
             output_stream.setDelegate(Some(&ProtocolObject::from_retained(delegate.clone())));
-            output_stream.scheduleInRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSDefaultRunLoopMode);
+            let rl = ble_runloop();
+            output_stream.scheduleInRunLoop_forMode(rl, NSDefaultRunLoopMode);
             output_stream.open();
 
             let center = NSNotificationCenter::defaultCenter();
@@ -185,9 +219,7 @@ define_class!(
         fn handle_event(&self, stream: &NSStream, event_code: NSStreamEvent) {
             let input_stream = stream.downcast_ref::<NSInputStream>().unwrap();
             if let NSStreamEvent::HasBytesAvailable = event_code {
-                // This is the only writer task, so there should never be contention on this lock
                 let mut writer = self.ivars().writer.try_lock().unwrap();
-                // This is the the only task that writes to the pipe so at least this many bytes will be available
                 let to_fill = writer.get_ref().capacity() - writer.get_ref().len();
                 let mut buf = vec![0u8; to_fill].into_boxed_slice();
                 let res = unsafe { input_stream.read_maxLength(NonNull::new_unchecked(buf.as_mut_ptr()), buf.len()) };
@@ -239,7 +271,11 @@ define_class!(
                 self.send_packet(output_stream)
             }
         }
+    }
 
+    // NSNotificationCenter handler — not part of NSStreamDelegate protocol.
+    // objc2's define_class! rejects non-protocol methods inside protocol impl blocks.
+    impl OutputStreamDelegate {
         #[unsafe(method(onNotified:))]
         fn on_notified(&self, _n: &NSNotification) {
             let stream = unsafe { self.ivars().stream.get() };
@@ -261,7 +297,6 @@ impl OutputStreamDelegate {
     fn send_packet(&self, output_stream: &NSOutputStream) {
         let mut receiver = self.ivars().receiver.lock().unwrap();
 
-        // This is racy but there will always be at least this many bytesin the channel
         let to_write = receiver.get_ref().len();
         if to_write == 0 {
             trace!("No data to write");
