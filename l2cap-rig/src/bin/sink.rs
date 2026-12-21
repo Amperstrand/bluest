@@ -1,7 +1,7 @@
 //! The listening peer. Linux, on `bluer` — bluest has no listening side.
 //!
 //! ```text
-//! l2cap-sink [--psm N] [--stall SECS]
+//! l2cap-sink [--psm N] [--stall SECS] [--read-every MS]
 //! ```
 //!
 //! Binds an LE L2CAP listener on the adapter, prints `LISTENING <psm>`, accepts
@@ -10,8 +10,11 @@
 //! when the channel ended before the last byte. `--stall` is the number of
 //! seconds the sink waits *before* it reads anything: with it, the pump's
 //! writes meet a link that is not draining — the state in which a sender's
-//! buffering (the pipe capacity) and its handling of a stream that accepts
-//! only part of a write both become visible.
+//! handling of a stream that accepts only part of a write becomes visible.
+//! `--read-every` is a pause after each 16 KiB read, a link that drains
+//! *slowly* rather than not at all: the state in which the size of the
+//! sender's buffering (its pipe) shows — a big pipe lets the writer finish
+//! at once, a small one paces it by the link.
 //!
 //! The Mac finds this adapter by its advertised name: run `linux-advertise.sh`
 //! beside it, which makes the adapter connectable under the name the pump
@@ -38,6 +41,13 @@ fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let psm = u16::try_from(arg_u64(&args, "psm", 0x81)?)?;
         let stall = arg_u64(&args, "stall", 0)?;
+        let read_every_ms = arg_u64(&args, "read-every", 0)?;
+        let pace = if read_every_ms > 0 {
+            eprintln!("PACE: a {read_every_ms}ms pause after every 16 KiB read");
+            Some(Duration::from_millis(read_every_ms))
+        } else {
+            None
+        };
 
         let listener = StreamListener::bind(SocketAddr::new(Address::any(), AddressType::LePublic, psm)).await?;
         let local = listener.as_ref().local_addr()?;
@@ -78,6 +88,9 @@ fn main() -> ExitCode {
             }
             hash.write(&buf[..n]);
             got += n as u64;
+            if let Some(pause) = pace {
+                tokio::time::sleep(pause).await;
+            }
         };
 
         let elapsed = started.elapsed();
